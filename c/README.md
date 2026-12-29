@@ -9,7 +9,7 @@ Python 版 [myprintx](../python/) 的 C 语言移植，覆盖除「日志副本�
 * 自动前缀 — 日期 / 时间 / PID / 自定义标签 / 调用位置
 * 显示开关 — 总开关 `set_show` 与分类开关 `show_debug` 等
 * 快捷输出 — `info()`、`warn()`、`error()`、`exception()`、`debug()`
-* 运行计时 — `timer_start` / `timer_end` / `timer_elapsed`
+* 运行计时 — 手动 `timer_start` / `timer_end`、作用域 `MYPRINTX_TIMER_SCOPE`、函数 `timer_run`
 
 ## 文件
 
@@ -109,12 +109,21 @@ int main(void) {
     myprintx.show_debug(0);                /* 只屏蔽 debug */
     myprintx.set_show(0);                  /* 屏蔽所有输出 */
 
-    /* 计时 */
+    /* 计时（手动开始/结束） */
     myprintx.timer_start("下载");
     /* ... 工作 ... */
     double elapsed;
     myprintx.timer_end("下载", &elapsed);  /* [TIMER] 下载 | 耗时 0.001 秒 */
     myprintx.timer_clear();
+
+    /* 作用域计时（对应 Python with myprintx.timer(...)） */
+    MYPRINTX_TIMER_SCOPE(scope, "数据处理") {
+        /* ... 被计时的代码 ... */
+    }
+    /* 离开作用域自动输出，耗时读 scope.elapsed */
+
+    /* 函数计时（对应 Python @myprintx.timer(...)，仅限无参无返回函数） */
+    myprintx.timer_run("计算", my_function, &elapsed);
     return 0;
 }
 ```
@@ -165,7 +174,9 @@ myprintx.color_code("green", NULL, "bold", code, sizeof(code));
 | `myprintx.patch_prefix / unpatch_prefix` | 自动前缀开关 |
 | `myprintx.set_show / is_show` | 总开关 |
 | `myprintx.show_debug / show_info / show_warn / show_error` | 分类开关 |
-| `myprintx.timer_start / timer_end / timer_elapsed / timer_clear` | 运行计时 |
+| `myprintx.timer_start / timer_end / timer_elapsed / timer_clear` | 运行计时（手动开始/结束） |
+| `myprintx.timer_scope_begin / timer_scope_end` + `MYPRINTX_TIMER_SCOPE` 宏 | 作用域计时（对应 Python `with timer(...)`） |
+| `myprintx.timer_run(name, func, &elapsed)` | 函数计时（对应 Python `@timer(...)`，无参无返回函数） |
 | `myprintx.format_json / format_list` | 格式化函数（写入缓冲区，不打印） |
 | `myprintx.color_code(fg, bg, style, buf, size)` | 仅生成 ANSI 序列，供嵌入自定义格式 |
 
@@ -188,6 +199,8 @@ myprintx.color_code("green", NULL, "bold", code, sizeof(code));
 | `MYPRINTX_ERR_TYPE` | 颜色 / 前缀 / 计时器名超长 | `TypeError` |
 | `MYPRINTX_ERR_BUF` | 缓冲区不足 / 内存分配失败 | — |
 | `MYPRINTX_ERR_STATE` | 计时器重复开始 / 结束未启动的计时器 | `RuntimeError` |
+| `MYPRINTX_ERR_IO` | 文件流写入或 flush 失败 | — |
+| `MYPRINTX_ERR_MEMORY` | 内部动态内存分配失败 | — |
 
 ## 与 Python 版的差异
 
@@ -198,11 +211,14 @@ myprintx.color_code("green", NULL, "bold", code, sizeof(code));
 * `show_pid` 自动模式不检测子进程（C 无 multiprocessing 概念）；需要显示 PID 时显式传 1
 * JSON 美化由内置解析器完成：数字原样输出、非 ASCII 字符不转 `\uXXXX`、不接受单引号 / `NaN` / `Infinity`
 * 全局状态（前缀配置、开关、计时器）非线程安全，与 Python 版一致
+* `MYPRINTX_PRINT_EX` 是 C99 专用宏；C++ 请构造 `myprintx_print_opts` 后调用 `myprintx.print_ex()`
+* `print_ex` 的文本与拼接缓冲区默认容量为 65536 字节，可在包含 `myprintx.h` 前定义 `MYPRINTX_OUTPUT_MAX` 覆盖
+* JSON 美化器限制最大嵌套深度为 128；超过限制时 `format="json"` 保留原始文本，直接格式化 API 也按原始文本回退
 
 ## 测试
 
 ```sh
-# 全部测试（121 个断言）
+# 全部测试
 gcc -I. -Wall -Wextra -std=c99 tests/test_myprintx_color.c myprintx.c -o /tmp/test_color && /tmp/test_color
 gcc -I. -Wall -Wextra -std=c99 tests/test_myprintx_ext.c   myprintx.c -o /tmp/test_ext   && /tmp/test_ext
 

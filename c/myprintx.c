@@ -2,6 +2,10 @@
  * myprintx —— C 语言版本实现（与 myprintx.h 配套）
  */
 
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "myprintx.h"
 
 #include <stdio.h>
@@ -57,6 +61,12 @@ static int myprintx_timer_start(const char *name);
 static int myprintx_timer_end(const char *name, double *elapsed_out);
 static double myprintx_timer_elapsed(const char *name);
 static void myprintx_timer_clear(void);
+static int timer_report(const char *name, double elapsed);
+static int myprintx_timer_scope_begin(myprintx_timer_scope *scope,
+                                      const char *name);
+static int myprintx_timer_scope_end(myprintx_timer_scope *scope);
+static int myprintx_timer_run(const char *name, void (*function)(void),
+                              double *elapsed_out);
 static int myprintx_format_json(const char *json, char *out, size_t size);
 static int myprintx_format_list(const char *const *items, char *out, size_t size);
 static int myprintx_color_code(const char *fg, const char *bg, const char *style,
@@ -177,8 +187,12 @@ static int hex_val(char c)
 /* 追加字符串到缓冲区，返回 0 成功，-1 缓冲区不足 */
 static int buf_append(char *buf, size_t size, size_t *used, const char *src)
 {
-    size_t len = strlen(src);
-    if (*used + len + 1 > size) {
+    size_t len;
+    if (buf == NULL || used == NULL || src == NULL || *used >= size) {
+        return -1;
+    }
+    len = strlen(src);
+    if (len > size - *used - 1) {
         return -1;
     }
     memcpy(buf + *used, src, len);
@@ -501,7 +515,10 @@ typedef struct {
     int indent;        /* 当前缩进层级 */
     int failed;        /* 解析失败标记 */
     int overflow;      /* 输出溢出标记（仅验证时继续解析） */
+    unsigned int depth; /* 当前嵌套深度 */
 } json_ctx;
+
+#define MYPRINTX_JSON_MAX_DEPTH 128U
 
 static void json_out(json_ctx *c, const char *s)
 {
@@ -509,7 +526,7 @@ static void json_out(json_ctx *c, const char *s)
     if (c->out == NULL) {
         return;
     }
-    if (c->used + len + 1 > c->size) {
+    if (c->used >= c->size || len > c->size - c->used - 1) {
         c->overflow = 1;
         return;
     }
@@ -567,8 +584,12 @@ static void json_string(json_ctx *c)
             case 'r':  json_out(c, "\\r");  break;
             case 't':  json_out(c, "\\t");  break;
             case 'u': {
-                /* \uXXXX：验证 4 位十六进制，非 ASCII 原样保留转义序列 */
+                /* \uXXXX：先确认剩余长度，再验证 4 位十六进制。 */
                 int i;
+                if (strlen(c->src + c->pos) < 4) {
+                    c->failed = 1;
+                    return;
+                }
                 for (i = 0; i < 4; i++) {
                     if (hex_val(c->src[c->pos + (size_t)i]) < 0) {
                         c->failed = 1;
@@ -577,6 +598,7 @@ static void json_string(json_ctx *c)
                 }
                 esc[0] = '\\';
                 esc[1] = 'u';
+                esc[2] = '\0';
                 json_out(c, esc);
                 {
                     char quad[5];
@@ -658,6 +680,11 @@ static void json_number(json_ctx *c)
 
 static void json_container(json_ctx *c, char open, char close)
 {
+    if (c->depth >= MYPRINTX_JSON_MAX_DEPTH) {
+        c->failed = 1;
+        return;
+    }
+    c->depth++;
     json_out(c, open == '{' ? "{" : "[");
     c->indent++;
     c->pos++; /* 跳过开括号 */
@@ -665,6 +692,7 @@ static void json_container(json_ctx *c, char open, char close)
     if (c->src[c->pos] == close) {
         c->pos++;
         c->indent--;
+        c->depth--;
         json_out(c, close == '}' ? "}" : "]");
         return;
     }
@@ -716,6 +744,7 @@ static void json_container(json_ctx *c, char open, char close)
         json_out(c, pad);
         json_out(c, close == '}' ? "}" : "]");
     }
+    c->depth--;
 }
 
 static void json_value(json_ctx *c)
@@ -758,7 +787,7 @@ static void json_value(json_ctx *c)
 
 /*
  * 解析并美化 JSON 文本。out 为 NULL 时仅验证。
- * 返回 1 合法（out 已写入美化结果），0 非法（out 内容未定义，调用方应还原原文）。
+ * 返回 1 合法且完整写入，0 非法，-1 合法但输出缓冲区不足。
  */
 static int json_beautify(const char *text, char *out, size_t size)
 {
@@ -777,7 +806,7 @@ static int json_beautify(const char *text, char *out, size_t size)
     if (c.src[c.pos] != '\0') {
         return 0; /* 尾部有剩余内容 */
     }
-    return 1;
+    return c.overflow ? -1 : 1;
 }
 
 /* ---------- 内部：list 格式化 ---------- */
@@ -827,9 +856,15 @@ static int myprintx_format_json(const char *json, char *out, size_t size)
     if (out == NULL || size == 0) {
         return MYPRINTX_ERR_BUF;
     }
+    int json_rc;
     out[0] = '\0';
-    if (json_beautify(json, out, size)) {
+    json_rc = json_beautify(json, out, size);
+    if (json_rc > 0) {
         return MYPRINTX_OK;
+    }
+    if (json_rc < 0) {
+        out[0] = '\0';
+        return MYPRINTX_ERR_BUF;
     }
     /* 非法 JSON：原样复制（与 print 的 format="json" 行为一致） */
     if (strlen(json) + 1 > size) {
@@ -1007,7 +1042,7 @@ static int apply_format(const myprintx_print_opts *opts,
     }
     if (ieq(fmt, "json")) {
         if (opts->items != NULL) {
-            /* items 按 JSON 字符串数组输出 */
+            /* items 按 JSON 字符串数组输出，转义全部 JSON 控制字符。 */
             size_t used = 0;
             size_t i;
             size_t count = 0;
@@ -1017,38 +1052,39 @@ static int apply_format(const myprintx_print_opts *opts,
                 return MYPRINTX_ERR_BUF;
             }
             for (i = 0; i < count; i++) {
-                char esc[MYPRINTX_COLOR_MAX * 8];
-                size_t e = 0;
-                size_t j;
+                const unsigned char *cur = (const unsigned char *)opts->items[i];
                 if (i > 0 && buf_append(text_buf, text_size, &used, ",") != 0) {
                     return MYPRINTX_ERR_BUF;
                 }
                 if (buf_append(text_buf, text_size, &used, "\n  \"") != 0) {
                     return MYPRINTX_ERR_BUF;
                 }
-                for (j = 0; opts->items[i][j] != '\0'; j++) {
-                    char ch = opts->items[i][j];
-                    if (ch == '"' || ch == '\\') {
-                        char pair[3];
-                        pair[0] = '\\';
-                        pair[1] = ch;
-                        pair[2] = '\0';
-                        esc[0] = '\0';
-                        if (buf_append(esc, sizeof(esc), &e, pair) != 0) {
-                            return MYPRINTX_ERR_BUF;
+                while (*cur != '\0') {
+                    const char *escaped = NULL;
+                    char unicode_escape[7];
+                    switch (*cur) {
+                    case '"': escaped = "\\\""; break;
+                    case '\\': escaped = "\\\\"; break;
+                    case '\b': escaped = "\\b"; break;
+                    case '\f': escaped = "\\f"; break;
+                    case '\n': escaped = "\\n"; break;
+                    case '\r': escaped = "\\r"; break;
+                    case '\t': escaped = "\\t"; break;
+                    default:
+                        if (*cur < 0x20) {
+                            (void)snprintf(unicode_escape, sizeof(unicode_escape),
+                                           "\\u%04X", (unsigned int)*cur);
+                            escaped = unicode_escape;
                         }
-                    } else {
-                        char one[2];
-                        one[0] = ch;
-                        one[1] = '\0';
-                        esc[0] = '\0';
-                        if (buf_append(esc, sizeof(esc), &e, one) != 0) {
-                            return MYPRINTX_ERR_BUF;
-                        }
+                        break;
                     }
-                    if (buf_append(text_buf, text_size, &used, esc) != 0) {
+                    if (escaped != NULL) {
+                        if (buf_append(text_buf, text_size, &used, escaped) != 0)
+                            return MYPRINTX_ERR_BUF;
+                    } else if (buf_append_char(text_buf, text_size, &used, (char)*cur) != 0) {
                         return MYPRINTX_ERR_BUF;
                     }
+                    cur++;
                 }
                 if (buf_append(text_buf, text_size, &used, "\"") != 0) {
                     return MYPRINTX_ERR_BUF;
@@ -1064,10 +1100,15 @@ static int apply_format(const myprintx_print_opts *opts,
             return MYPRINTX_OK;
         }
         /* text 按合法 JSON 美化，非法保持原样（对应 Python 语义） */
-        if (json_beautify(opts->text, text_buf, text_size)) {
-            *text_out = text_buf;
-        } else {
-            *text_out = opts->text;
+        {
+            int json_rc = json_beautify(opts->text, text_buf, text_size);
+            if (json_rc > 0) {
+                *text_out = text_buf;
+            } else if (json_rc < 0) {
+                return MYPRINTX_ERR_BUF;
+            } else {
+                *text_out = opts->text;
+            }
         }
         return MYPRINTX_OK;
     }
@@ -1092,10 +1133,15 @@ static int apply_format(const myprintx_print_opts *opts,
             *text_out = text_buf;
             return MYPRINTX_OK;
         }
-        if (json_beautify(opts->text, text_buf, text_size)) {
-            *text_out = text_buf;
-        } else {
-            *text_out = opts->text;
+        {
+            int json_rc = json_beautify(opts->text, text_buf, text_size);
+            if (json_rc > 0) {
+                *text_out = text_buf;
+            } else if (json_rc < 0) {
+                return MYPRINTX_ERR_BUF;
+            } else {
+                *text_out = opts->text;
+            }
         }
         return MYPRINTX_OK;
     }
@@ -1108,8 +1154,8 @@ static int myprintx_print_ex(const myprintx_print_opts *opts)
 {
     char code_buf[MYPRINTX_COLOR_MAX * 4];
     char prefix_buf[MYPRINTX_COLOR_MAX * 8];
-    char text_buf[2048];
-    char joined_buf[2048];
+    char text_buf[MYPRINTX_OUTPUT_MAX];
+    char joined_buf[MYPRINTX_OUTPUT_MAX];
     const char *text_out;
     const char *tag = NULL;
     const char *effective_fg;
@@ -1201,23 +1247,16 @@ static int myprintx_print_ex(const myprintx_print_opts *opts)
     end = (opts->end != NULL) ? opts->end : "\n";
     file = (opts->file != NULL) ? opts->file : stdout;
 
-    if (prefix_buf[0] != '\0') {
-        fputs(prefix_buf, file);
+    if ((prefix_buf[0] != '\0' && fputs(prefix_buf, file) == EOF) ||
+        (tag != NULL && (fputs(tag, file) == EOF || fputc(' ', file) == EOF)) ||
+        (code_buf[0] != '\0' && fputs(code_buf, file) == EOF) ||
+        fputs(text_out, file) == EOF ||
+        (code_buf[0] != '\0' && fputs(ANSI_RESET, file) == EOF) ||
+        fputs(end, file) == EOF) {
+        return MYPRINTX_ERR_IO;
     }
-    if (tag != NULL) {
-        fputs(tag, file);
-        fputc(' ', file);
-    }
-    if (code_buf[0] != '\0') {
-        fputs(code_buf, file);
-        fputs(text_out, file);
-        fputs(ANSI_RESET, file);
-    } else {
-        fputs(text_out, file);
-    }
-    fputs(end, file);
-    if (opts->flush) {
-        fflush(file);
+    if (opts->flush && fflush(file) != 0) {
+        return MYPRINTX_ERR_IO;
     }
     return MYPRINTX_OK;
 }
@@ -1248,7 +1287,10 @@ static int myprintx_exception(const char *text)
 {
     char full[MYPRINTX_COLOR_MAX * 8];
     char err_desc[256];
-    snprintf(err_desc, sizeof(err_desc), "errno=%d (%s)", errno, strerror(errno));
+    int saved_errno = errno;
+    const char *err_text = strerror(saved_errno);
+    snprintf(err_desc, sizeof(err_desc), "errno=%d (%s)", saved_errno,
+             err_text != NULL ? err_text : "unknown error");
     if (text != NULL && text[0] != '\0') {
         snprintf(full, sizeof(full), "%s\n%s", text, err_desc);
     } else {
@@ -1312,15 +1354,24 @@ static double now_monotonic(void)
 #if defined(_WIN32)
     LARGE_INTEGER freq;
     LARGE_INTEGER counter;
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&counter);
-    return (double)counter.QuadPart / (double)freq.QuadPart;
+    if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0 &&
+        QueryPerformanceCounter(&counter)) {
+        return (double)counter.QuadPart / (double)freq.QuadPart;
+    }
+    return (double)GetTickCount() / 1000.0;
 #else
     struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
-        return (double)clock() / (double)CLOCKS_PER_SEC;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
     }
-    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+    {
+        struct timeval tv;
+        if (gettimeofday(&tv, NULL) == 0) {
+            return (double)tv.tv_sec + (double)tv.tv_usec / 1e6;
+        }
+    }
+    /* 极端平台降级：明确返回 wall-clock epoch，而非语义不同的 CPU 时间。 */
+    return (double)time(NULL);
 #endif
 }
 
@@ -1333,7 +1384,7 @@ static int myprintx_timer_start(const char *name)
     if (name == NULL || name[0] == '\0') {
         return MYPRINTX_ERR_ARG;
     }
-    if (strlen(name) >= sizeof(node->name)) {
+    if (strlen(name) >= MYPRINTX_NAME_MAX) {
         return MYPRINTX_ERR_TYPE;
     }
 
@@ -1346,7 +1397,7 @@ static int myprintx_timer_start(const char *name)
 
     node = (timer_node *)malloc(sizeof(timer_node));
     if (node == NULL) {
-        return MYPRINTX_ERR_BUF;
+        return MYPRINTX_ERR_MEMORY;
     }
     snprintf(node->name, sizeof(node->name), "%s", name);
     node->start = now_monotonic();
@@ -1360,8 +1411,6 @@ static int myprintx_timer_end(const char *name, double *elapsed_out)
     timer_node **pp;
     timer_node *node;
     double elapsed;
-    char line[MYPRINTX_COLOR_MAX * 8];
-    size_t used = 0;
 
     if (name == NULL) {
         return MYPRINTX_ERR_ARG;
@@ -1384,28 +1433,8 @@ static int myprintx_timer_end(const char *name, double *elapsed_out)
     if (elapsed_out != NULL) {
         *elapsed_out = elapsed;
     }
-
-    /* 输出计时结果（受总开关控制） */
-    if (G.show) {
-        char num[32];
-        snprintf(num, sizeof(num), "%.3f", elapsed);
-        line[0] = '\0';
-        if (buf_append(line, sizeof(line), &used, "[TIMER] ") != 0 ||
-            buf_append(line, sizeof(line), &used, name) != 0 ||
-            buf_append(line, sizeof(line), &used, " | 耗时 ") != 0 ||
-            buf_append(line, sizeof(line), &used, num) != 0 ||
-            buf_append(line, sizeof(line), &used, " 秒") != 0) {
-            return MYPRINTX_ERR_BUF;
-        }
-        {
-            /* 走通用打印以获得前缀与颜色能力 */
-            myprintx_print_opts opts;
-            memset(&opts, 0, sizeof(opts));
-            opts.text = line;
-            return myprintx_print_ex(&opts);
-        }
-    }
-    return MYPRINTX_OK;
+    /* 输出计时结果（受总开关 / 前缀控制） */
+    return timer_report(name, elapsed);
 }
 
 static double myprintx_timer_elapsed(const char *name)
@@ -1429,6 +1458,93 @@ static void myprintx_timer_clear(void)
         node = next;
     }
     G.timers = NULL;
+}
+
+/* ---------- 内部：计时结果输出（供各计时出口共用） ---------- */
+
+static int timer_report(const char *name, double elapsed)
+{
+    char line[MYPRINTX_COLOR_MAX * 4];
+    size_t used = 0;
+    char num[32];
+
+    if (!G.show) {
+        return MYPRINTX_OK;
+    }
+    snprintf(num, sizeof(num), "%.3f", elapsed);
+    line[0] = '\0';
+    if (buf_append(line, sizeof(line), &used, "[TIMER] ") != 0 ||
+        buf_append(line, sizeof(line), &used, name) != 0 ||
+        buf_append(line, sizeof(line), &used, " | 耗时 ") != 0 ||
+        buf_append(line, sizeof(line), &used, num) != 0 ||
+        buf_append(line, sizeof(line), &used, " 秒") != 0) {
+        return MYPRINTX_ERR_BUF;
+    }
+    {
+        /* 走通用打印以获得前缀与颜色能力 */
+        myprintx_print_opts opts;
+        memset(&opts, 0, sizeof(opts));
+        opts.text = line;
+        return myprintx_print_ex(&opts);
+    }
+}
+
+/* ---------- 作用域计时 / 函数计时 ---------- */
+
+static int myprintx_timer_scope_begin(myprintx_timer_scope *scope,
+                                      const char *name)
+{
+    if (scope == NULL) {
+        return MYPRINTX_ERR_ARG;
+    }
+    memset(scope, 0, sizeof(*scope));
+    scope->elapsed = -1.0;
+    if (name == NULL || name[0] == '\0') {
+        return MYPRINTX_ERR_ARG;
+    }
+    if (strlen(name) >= sizeof(scope->name)) {
+        return MYPRINTX_ERR_TYPE;
+    }
+    strcpy(scope->name, name);
+    scope->start = now_monotonic();
+    scope->active = 1;
+    return MYPRINTX_OK;
+}
+
+static int myprintx_timer_scope_end(myprintx_timer_scope *scope)
+{
+    if (scope == NULL) {
+        return MYPRINTX_ERR_ARG;
+    }
+    if (!scope->active) {
+        return MYPRINTX_ERR_STATE; /* 重复 end 或未 begin */
+    }
+    scope->elapsed = now_monotonic() - scope->start;
+    scope->active = 0;
+    return timer_report(scope->name, scope->elapsed);
+}
+
+static int myprintx_timer_run(const char *name, void (*function)(void),
+                              double *elapsed_out)
+{
+    double start;
+    double elapsed;
+    int rc;
+
+    if (name == NULL || name[0] == '\0' || function == NULL) {
+        return MYPRINTX_ERR_ARG;
+    }
+    if (strlen(name) >= MYPRINTX_NAME_MAX) {
+        return MYPRINTX_ERR_TYPE;
+    }
+    start = now_monotonic();
+    function();
+    elapsed = now_monotonic() - start;
+    if (elapsed_out != NULL) {
+        *elapsed_out = elapsed;
+    }
+    rc = timer_report(name, elapsed);
+    return rc;
 }
 
 /* ---------- 公开 API：命名空间接口 ---------- */
@@ -1469,6 +1585,11 @@ const myprintx_namespace myprintx = {
     myprintx_timer_end,
     myprintx_timer_elapsed,
     myprintx_timer_clear,
+    myprintx_timer_scope_begin,
+    myprintx_timer_scope_end,
+
+    /* 6b. 函数计时 */
+    myprintx_timer_run,
 
     /* 7. 格式化辅助 */
     myprintx_format_json,

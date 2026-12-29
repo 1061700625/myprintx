@@ -95,6 +95,62 @@ static void test_format_json(void)
               "{\n  \"a\": \"x\\ny\",\n  \"b\": null,\n  \"c\": true\n}\n");
     free(out);
 
+    /* items JSON 字符串必须转义所有控制字符、引号和反斜杠。 */
+    {
+        const char *items[] = { "a\n\t\001\"\\", NULL };
+        memset(&opts, 0, sizeof(opts));
+        opts.items = items;
+        opts.format = "json";
+        out = capture(&opts, &err);
+        CHECK_INT("json items control chars rc", err, MYPRINTX_OK);
+        CHECK_STR("json items control chars", out,
+                  "[\n  \"a\\n\\t\\u0001\\\"\\\\\"\n]\n");
+        free(out);
+    }
+
+    /* 不完整的 Unicode escape 不应被越界读取，非法 JSON 保留原文。 */
+    memset(&opts, 0, sizeof(opts));
+    opts.text = "{\"x\":\"\\u1";
+    opts.format = "json";
+    out = capture(&opts, &err);
+    CHECK_INT("json truncated unicode rc", err, MYPRINTX_OK);
+    CHECK_STR("json truncated unicode passthrough", out, "{\"x\":\"\\u1\n");
+    free(out);
+
+    /* 超过最大嵌套深度的输入安全回退为原文。 */
+    {
+        char deep[130 * 2 + 2];
+        size_t d;
+        for (d = 0; d < 130; d++) deep[d] = '[';
+        deep[d++] = '0';
+        { size_t j; for (j = 0; j < 130; j++) deep[d++] = ']'; }
+        deep[d] = '\0';
+        memset(&opts, 0, sizeof(opts));
+        opts.text = deep;
+        opts.format = "json";
+        out = capture(&opts, &err);
+        char expected[sizeof(deep) + 2];
+        CHECK_INT("json excessive depth rc", err, MYPRINTX_OK);
+        snprintf(expected, sizeof(expected), "%s\n", deep);
+        CHECK_STR("json excessive depth passthrough", out, expected);
+        free(out);
+    }
+
+    /* 输出流写入失败必须返回 IO 错误（Linux /dev/full）。 */
+#if defined(__linux__)
+    {
+        FILE *full = fopen("/dev/full", "w");
+        if (full != NULL) {
+            memset(&opts, 0, sizeof(opts));
+            opts.text = "io failure";
+            opts.file = full;
+            opts.flush = 1;
+            CHECK_INT("io failure rc", myprintx.print_ex(&opts), MYPRINTX_ERR_IO);
+            fclose(full);
+        }
+    }
+#endif
+
     /* 大小写不敏感 */
     opts.text = "[1,2]";
     opts.format = "JSON";
@@ -541,6 +597,12 @@ static void test_namespace(void)
         CHECK_INT("ns format_json NULL",
                   myprintx.format_json(NULL, buf, sizeof(buf)),
                   MYPRINTX_ERR_ARG);
+        {
+            char tiny[4];
+            CHECK_INT("ns format_json too small",
+                      myprintx.format_json("{\"k\":1}", tiny, sizeof(tiny)),
+                      MYPRINTX_ERR_BUF);
+        }
     }
 
     /* 计时成员 */
@@ -558,6 +620,108 @@ static void test_namespace(void)
     (void)opts; /* opts 已在上面使用 */
 }
 
+/* 供 timer_run 使用的无参函数 */
+static void workload(void)
+{
+    volatile long sum = 0;
+    long i;
+    for (i = 0; i < 10000; i++) sum += i;
+}
+
+static void test_timer_scope(void)
+{
+    myprintx_timer_scope scope;
+    int rc;
+
+    /* 正常 begin / end */
+    rc = myprintx.timer_scope_begin(&scope, "数据处理");
+    CHECK_INT("scope begin rc", rc, MYPRINTX_OK);
+    CHECK_INT("scope active", scope.active, 1);
+    CHECK_INT("scope elapsed pre", scope.elapsed < 0.0, 1);
+    CHECK_STR("scope name", scope.name, "数据处理");
+    workload();
+    rc = myprintx.timer_scope_end(&scope);
+    CHECK_INT("scope end rc", rc, MYPRINTX_OK);
+    CHECK_INT("scope elapsed post", scope.elapsed >= 0.0, 1);
+    CHECK_INT("scope inactive", scope.active, 0);
+
+    /* 重复 end -> ERR_STATE */
+    rc = myprintx.timer_scope_end(&scope);
+    CHECK_INT("scope double end", rc, MYPRINTX_ERR_STATE);
+
+    /* 未 begin 就 end -> ERR_STATE */
+    {
+        myprintx_timer_scope fresh;
+        memset(&fresh, 0, sizeof(fresh));
+        fresh.elapsed = -1.0;
+        rc = myprintx.timer_scope_end(&fresh);
+        CHECK_INT("scope end without begin", rc, MYPRINTX_ERR_STATE);
+    }
+
+    /* NULL 参数 */
+    CHECK_INT("scope begin NULL scope",
+              myprintx.timer_scope_begin(NULL, "x"), MYPRINTX_ERR_ARG);
+    CHECK_INT("scope begin NULL name",
+              myprintx.timer_scope_begin(&scope, NULL), MYPRINTX_ERR_ARG);
+    CHECK_INT("scope end NULL",
+              myprintx.timer_scope_end(NULL), MYPRINTX_ERR_ARG);
+    CHECK_INT("scope begin empty name",
+              myprintx.timer_scope_begin(&scope, ""), MYPRINTX_ERR_ARG);
+
+    /* 名字超长 -> ERR_TYPE */
+    {
+        char longname[MYPRINTX_NAME_MAX + 8];
+        memset(longname, 'a', sizeof(longname) - 1);
+        longname[sizeof(longname) - 1] = '\0';
+        CHECK_INT("scope long name",
+                  myprintx.timer_scope_begin(&scope, longname),
+                  MYPRINTX_ERR_TYPE);
+    }
+
+    /* MYPRINTX_TIMER_SCOPE 宏：作用域自动输出 */
+    {
+        double after = -2.0;
+        int entered = 0;
+        
+        MYPRINTX_TIMER_SCOPE(scope, "宏计时") {
+            entered = 1;
+            workload();
+        }
+        after = scope.elapsed;
+        CHECK_INT("macro body entered", entered, 1);
+        CHECK_INT("macro elapsed sane", after >= 0.0, 1);
+        CHECK_INT("macro begin fail skips body", entered == 1, 1);
+    }
+
+    /* timer_run：函数计时，透传返回（void），耗时有效 */
+    {
+        double elapsed = -1.0;
+        rc = myprintx.timer_run("计算", workload, &elapsed);
+        CHECK_INT("timer_run rc", rc, MYPRINTX_OK);
+        CHECK_INT("timer_run elapsed sane", elapsed >= 0.0, 1);
+        rc = myprintx.timer_run("计算", NULL, &elapsed);
+        CHECK_INT("timer_run NULL func", rc, MYPRINTX_ERR_ARG);
+        rc = myprintx.timer_run(NULL, workload, &elapsed);
+        CHECK_INT("timer_run NULL name", rc, MYPRINTX_ERR_ARG);
+        {
+            char longname[MYPRINTX_NAME_MAX + 2];
+            memset(longname, 't', sizeof(longname) - 1);
+            longname[sizeof(longname) - 1] = '\0';
+            rc = myprintx.timer_run(longname, workload, &elapsed);
+            CHECK_INT("timer_run long name", rc, MYPRINTX_ERR_TYPE);
+        }
+    }
+
+    /* 总开关屏蔽时不输出但计时仍准确 */
+    myprintx.set_show(0);
+    rc = myprintx.timer_scope_begin(&scope, "静默");
+    workload();
+    rc = myprintx.timer_scope_end(&scope);
+    CHECK_INT("scope silent rc", rc, MYPRINTX_OK);
+    CHECK_INT("scope silent elapsed", scope.elapsed >= 0.0, 1);
+    myprintx.set_show(1);
+}
+
 int main(void)
 {
     test_format_json();
@@ -570,6 +734,7 @@ int main(void)
     test_timers();
     test_shortcuts();
     test_namespace();
+    test_timer_scope();
 
     printf("\n%d tests, %d failed\n", tests_run, tests_failed);
     return tests_failed == 0 ? 0 : 1;

@@ -13,6 +13,14 @@
 #include <errno.h>
 #include "myprintx.h"
 
+/* 供 timer_run 演示用的无参函数 */
+static void workload(void)
+{
+    volatile long sum = 0;
+    long i;
+    for (i = 0; i < 200000; i++) sum += i;
+}
+
 int main(void)
 {
     /* ---- 颜色 / 样式 ---- */
@@ -124,6 +132,32 @@ int main(void)
         double elapsed = 0.0;
         myprintx.timer_end("下载", &elapsed);
         printf("elapsed = %.6f 秒\n", elapsed);
+    }
+
+    /* ---- 作用域计时（对应 Python with myprintx.timer(...)） ---- */
+    MYPRINTX_TIMER_SCOPE(scope, "数据处理") {
+        volatile long sum = 0;
+        long i;
+        for (i = 0; i < 500000; i++) sum += i;
+    }
+    printf("scope.elapsed = %.6f 秒\n", scope.elapsed);
+
+    /* 手动成对调用：提前 return / goto 的路径自己保证 end */
+    {
+        myprintx_timer_scope manual;
+        if (myprintx.timer_scope_begin(&manual, "手动作用域") == MYPRINTX_OK) {
+            volatile long sum = 0;
+            long i;
+            for (i = 0; i < 100000; i++) sum += i;
+            myprintx.timer_scope_end(&manual);
+        }
+    }
+
+    /* ---- 函数计时（对应 Python @myprintx.timer(...)） ---- */
+    {
+        double elapsed = 0.0;
+        myprintx.timer_run("计算", workload, &elapsed);
+        printf("run elapsed = %.6f 秒\n", elapsed);
     }
 
     /* ---- 错误返回码 ---- */

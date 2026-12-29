@@ -61,13 +61,19 @@ extern "C" {
 #define MYPRINTX_ERR_ARG   (-1) /* 必需参数为 NULL，或 mode / format / 前缀参数非法 */
 #define MYPRINTX_ERR_VALUE (-2) /* RGB 分量越界或 Hex 格式非法（对应 Python ValueError） */
 #define MYPRINTX_ERR_TYPE  (-3) /* 颜色/前缀字符串过长（对应 Python TypeError） */
-#define MYPRINTX_ERR_BUF   (-4) /* 输出缓冲区为 NULL 或空间不足 / 内存分配失败 */
+#define MYPRINTX_ERR_BUF   (-4) /* 输出缓冲区为 NULL 或空间不足 */
 #define MYPRINTX_ERR_STATE (-5) /* 计时器状态错误：重复开始 / 结束未启动（对应 Python RuntimeError） */
+#define MYPRINTX_ERR_IO    (-6) /* FILE 输出或 flush 失败 */
+#define MYPRINTX_ERR_MEMORY (-7) /* 内部动态内存分配失败 */
 
 /* 单个颜色参数的最大长度（含结尾 '\0'） */
 #define MYPRINTX_COLOR_MAX 64
 /* 自定义前缀 / 计时器名称的最大长度（含结尾 '\0'） */
 #define MYPRINTX_NAME_MAX  64
+/* print_ex 内部文本缓冲区容量，可在包含头文件前覆盖。 */
+#ifndef MYPRINTX_OUTPUT_MAX
+#define MYPRINTX_OUTPUT_MAX 65536U
+#endif
 
 /* ============================================================
  * 扩展打印参数类型（供 myprintx.print_ex 使用）
@@ -139,6 +145,8 @@ typedef struct myprintx_print_opts {
  *
  * 示例：
  *   MYPRINTX_PRINT_EX(.text = "启动成功", .fg_color = "green");
+ * 注意：该宏使用 C99 复合字面量，仅供 C 代码使用；C++ 调用请直接构造
+ * myprintx_print_opts 并调用 myprintx.print_ex()。
  */
 #define MYPRINTX_PRINT_EX(...) \
     myprintx.print_ex(&(myprintx_print_opts){ __VA_ARGS__, \
@@ -147,6 +155,14 @@ typedef struct myprintx_print_opts {
 /* ============================================================
  * 命名空间接口（唯一调用风格：myprintx.print / myprintx.warn / ...）
  * ============================================================ */
+
+/* 作用域计时器状态（配合 timer_scope_begin / timer_scope_end 使用） */
+typedef struct myprintx_timer_scope {
+    char name[MYPRINTX_NAME_MAX]; /* 计时器名称 */
+    double start;                 /* 开始时刻（内部单调时钟） */
+    double elapsed;               /* 耗时秒数；begin 后为 -1.0，end 后有效 */
+    int active;                   /* 1 计时中 / 0 未开始或已结束 */
+} myprintx_timer_scope;
 
 /*
  * 通过函数指针结构体提供与 Python 版一致的调用风格：
@@ -249,6 +265,41 @@ typedef struct myprintx_namespace {
     /* 释放全部计时器状态（不输出） */
     void (*timer_clear)(void);
 
+    /* ---- 5b. 作用域计时（对应 Python timer() 上下文管理器） ---- */
+
+    /*
+     * 作用域计时器，对应 Python 的 with myprintx.timer("名称"):
+     *
+     *   myprintx_timer_scope scope;
+     *   if (myprintx.timer_scope_begin(&scope, "数据处理") == MYPRINTX_OK) {
+     *       ... 被计时的代码 ...
+     *       myprintx.timer_scope_end(&scope);   // 输出耗时
+     *   }
+     *
+     * C 无析构 / RAII，需要成对手动调用；提前 return / 跳出时请确保
+     * 调用 end（或用 MYPRINTX_TIMER_SCOPE 宏，见下）。
+     * elapsed 成员在 end 后有效（含结束时刻）；begin 后、end 前为 -1.0。
+     * 重复 end 或未 begin 就 end 返回 MYPRINTX_ERR_STATE，不输出。
+     */
+    int (*timer_scope_begin)(myprintx_timer_scope *scope, const char *name);
+    int (*timer_scope_end)(myprintx_timer_scope *scope);
+
+    /* ---- 5c. 函数计时（对应 Python timer() 装饰器） ---- */
+
+    /*
+     * 包装无参函数，对应 Python 的 @myprintx.timer("计算")：
+     *
+     *   double load;
+     *   myprintx.timer_run("计算", my_heavy_function, &load);
+     *
+     * 内部计时函数调用并输出 "[TIMER] 计算 | 耗时 x.xxx 秒"，
+     * 耗时写入 *elapsed_out（可为 NULL），函数返回值透传给调用方。
+     * 带参数 / 带返回值的函数无法在 C 中泛型包装，请改用
+     * timer_scope_begin / end 包住调用点（效果与装饰器一致）。
+     */
+    int (*timer_run)(const char *name, void (*function)(void),
+                     double *elapsed_out);
+
     /* ---- 6. 格式化辅助（写入缓冲区，不打印） ---- */
 
     /*
@@ -277,6 +328,34 @@ typedef struct myprintx_namespace {
     int (*color_code)(const char *fg, const char *bg, const char *style,
                       char *buf, size_t size);
 } myprintx_namespace;
+
+/*
+ * 作用域计时宏（最接近 Python with 语法的形态）：
+ *
+ *   MYPRINTX_TIMER_SCOPE(scope, "数据处理") {
+ *       ... 被计时的代码 ...
+ *   }   // 离开作用域时自动输出耗时
+ *
+ * 展开说明：外层 for 用 scope##_entered_ 标志保证只进入一次（begin 在
+ * 第一段执行，第二段条件在标志翻转后即假，避免 begin 被反复触发）；
+ * 内层 for 在循环体结束后自动 end。与手动成对调用相同的限制：循环体内
+ * return / goto 会跳过 end，这些路径请手动补调
+ * myprintx.timer_scope_end(&scope)（重复 end 安全，返回
+ * MYPRINTX_ERR_STATE 且不输出）。begin 失败时循环体不执行。
+ * scope 为本宏定义的 myprintx_timer_scope 类型变量名。
+ */
+#define MYPRINTX_TIMER_SCOPE(scope, name)                                       \
+    myprintx_timer_scope scope;                                                 \
+    int scope##_entered_ = 0;                                                   \
+    for (int scope##_ok_ = (myprintx.timer_scope_begin(&(scope), (name))        \
+                            == MYPRINTX_OK);                                    \
+         scope##_ok_ && !scope##_entered_;                                      \
+         scope##_ok_ = 0)                                                       \
+        if ((scope##_entered_ = 1, scope##_ok_))                                \
+            for (int scope##_once_ = 1; scope##_once_;                          \
+                 scope##_once_ = 0,                                             \
+                 (void)((scope).active &&                                       \
+                        myprintx.timer_scope_end(&(scope))))
 
 /* 全局命名空间实例：myprintx.print / myprintx.warn / ... */
 extern MYPRINTX_API const myprintx_namespace myprintx;
